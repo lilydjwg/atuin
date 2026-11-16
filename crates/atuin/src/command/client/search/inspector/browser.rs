@@ -86,6 +86,8 @@ pub struct Browser {
     output_max_scroll: usize,
     output_page_size: usize,
     output_return: View,
+
+    list_page_size: usize,
 }
 
 impl Browser {
@@ -188,6 +190,45 @@ impl Browser {
         };
     }
 
+    pub fn scroll_table_page(&mut self, next: bool, half: bool) -> Option<HistoryId> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let amount = if half {
+            (self.list_page_size / 2).max(1)
+        } else {
+            self.list_page_size.saturating_sub(1).max(1)
+        };
+        let selected = self.table.selected().unwrap_or(0);
+        let offset = self.table.offset();
+        let visual = selected.saturating_sub(offset).min(self.list_page_size.saturating_sub(1));
+
+        let max_offset = self.entries.len().saturating_sub(self.list_page_size);
+        let new_offset = if next {
+            (offset + amount).min(max_offset)
+        } else {
+            offset.saturating_sub(amount)
+        };
+        let new_selected = (new_offset + visual).min(self.entries.len() - 1);
+
+        *self.table.offset_mut() = new_offset;
+        self.table.select(Some(new_selected));
+        self.entries.get(new_selected).map(|entry| entry.id)
+    }
+
+    pub fn scroll_table_edge(&mut self, end: bool) -> Option<HistoryId> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let target = if end {
+            self.entries.len() - 1
+        } else {
+            0
+        };
+        self.table.select(Some(target));
+        self.entries.get(target).map(|entry| entry.id)
+    }
+
     pub async fn refresh(
         &mut self,
         db: &Sqlite,
@@ -264,6 +305,7 @@ impl Browser {
         let session = self.view == View::Session;
         let narrow = area.width < 90;
         let tiny = area.width < 65;
+        self.list_page_size = usize::from(area.height.saturating_sub(3).max(1));
 
         let rows = self.entries.iter().map(|entry| {
             let mut cells = vec![
@@ -526,6 +568,8 @@ fn guide(view: View, width: u16, styles: Styles, bindings: &Bindings) -> Line<'s
         View::Runs | View::Session => &[
             (&[InspectOutput], "output"),
             (&[InspectPrevious, InspectNext], "select"),
+            (&[ScrollPageUp, ScrollPageDown], "page"),
+            (&[ScrollToTop, ScrollToBottom], "jump"),
             (&[ReturnSelection], "edit"),
             (&[Exit], "search"),
             (&[InspectRuns, InspectSession, InspectStats], "views"),
@@ -785,6 +829,118 @@ mod tests {
         assert_eq!(browser.output_scroll, 100);
         browser.scroll_output_edge(false);
         assert_eq!(browser.output_scroll, 0);
+    }
+
+    #[rstest]
+    fn scroll_table_page_preserves_visual_position(history: History) {
+        let settings = Settings::utc();
+        let mut entries = vec![
+            Run::new(&history, false, &settings),
+            Run::new(&history, false, &settings),
+            Run::new(&history, false, &settings),
+            Run::new(&history, false, &settings),
+            Run::new(&history, false, &settings),
+        ];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.id = HistoryId::new(atuin_common::utils::uuid_v7_with_current_time(i));
+        }
+        let mut browser = Browser {
+            view: View::Runs,
+            entries,
+            list_page_size: 3,
+            ..Browser::default()
+        };
+
+        // Start with selection at visual row 2 (bottom of a 3-row viewport).
+        browser.table.select(Some(2));
+        *browser.table.offset_mut() = 0;
+
+        browser.scroll_table_page(true, false);
+        assert_eq!(browser.table.selected(), Some(4));
+        assert_eq!(browser.table.offset(), 2);
+        assert_eq!(browser.table.selected().unwrap() - browser.table.offset(), 2);
+
+        browser.scroll_table_page(false, false);
+        assert_eq!(browser.table.selected(), Some(2));
+        assert_eq!(browser.table.offset(), 0);
+        assert_eq!(browser.table.selected().unwrap() - browser.table.offset(), 2);
+
+        // Half-page preserves the same visual row.
+        browser.scroll_table_page(true, true);
+        assert_eq!(browser.table.selected(), Some(3));
+        assert_eq!(browser.table.offset(), 1);
+        assert_eq!(browser.table.selected().unwrap() - browser.table.offset(), 2);
+    }
+
+    #[rstest]
+    fn scroll_table_page_clamps_at_edges(history: History) {
+        let settings = Settings::utc();
+        let mut entries = vec![
+            Run::new(&history, true, &settings),
+            Run::new(&history, true, &settings),
+        ];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.id = HistoryId::new(atuin_common::utils::uuid_v7_with_current_time(i));
+        }
+        let mut browser = Browser {
+            view: View::Session,
+            entries,
+            list_page_size: 10,
+            ..Browser::default()
+        };
+        browser.table.select(Some(1));
+
+        browser.scroll_table_page(true, false);
+        assert_eq!(browser.table.selected(), Some(1)); // already at last
+
+        browser.scroll_table_page(false, false);
+        assert_eq!(browser.table.selected(), Some(0)); // 1 - 9 -> 0
+
+        browser.table.select(Some(0));
+        browser.scroll_table_page(false, false);
+        assert_eq!(browser.table.selected(), Some(0)); // already at first
+    }
+
+    #[rstest]
+    fn scroll_table_edge_jumps_to_extremes(history: History) {
+        let settings = Settings::utc();
+        let mut entries = vec![
+            Run::new(&history, false, &settings),
+            Run::new(&history, false, &settings),
+            Run::new(&history, false, &settings),
+        ];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.id = HistoryId::new(atuin_common::utils::uuid_v7_with_current_time(i));
+        }
+        let mut browser = Browser {
+            view: View::Runs,
+            entries,
+            ..Browser::default()
+        };
+        browser.table.select(Some(1));
+
+        browser.scroll_table_edge(true);
+        assert_eq!(browser.table.selected(), Some(2));
+
+        browser.scroll_table_edge(false);
+        assert_eq!(browser.table.selected(), Some(0));
+    }
+
+    #[rstest]
+    fn scroll_table_noop_when_empty() {
+        let mut browser = Browser {
+            view: View::Runs,
+            entries: vec![],
+            list_page_size: 10,
+            ..Browser::default()
+        };
+        browser.table.select(None);
+
+        browser.scroll_table_page(true, false);
+        assert_eq!(browser.table.selected(), None);
+
+        browser.scroll_table_edge(true);
+        assert_eq!(browser.table.selected(), None);
     }
 
     #[rstest]

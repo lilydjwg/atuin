@@ -536,10 +536,10 @@ impl State {
                         matches!(action, Action::ScrollHalfPageUp | Action::ScrollHalfPageDown);
                     if self.inspecting_state.browser.view == InspectorView::Output {
                         self.inspecting_state.browser.scroll_output_page(next, half);
-                    } else if next {
-                        self.inspecting_state.move_to_next();
-                    } else {
-                        self.inspecting_state.move_to_previous();
+                    } else if let Some(new_id) =
+                        self.inspecting_state.browser.scroll_table_page(next, half)
+                    {
+                        self.inspecting_state.current = Some(new_id);
                     }
                     return InputAction::Redraw;
                 }
@@ -554,6 +554,12 @@ impl State {
                         self.inspecting_state
                             .browser
                             .scroll_output_edge(matches!(action, Action::ScrollToBottom));
+                    } else if let Some(new_id) = self
+                        .inspecting_state
+                        .browser
+                        .scroll_table_edge(matches!(action, Action::ScrollToBottom))
+                    {
+                        self.inspecting_state.current = Some(new_id);
                     }
                     return InputAction::Redraw;
                 }
@@ -3479,6 +3485,61 @@ mod tests {
         let input = state.search.input.as_str().to_owned();
         let _ = state.handle_input(&settings, &Event::Paste("unwanted query".into()));
         assert_eq!(state.search.input.as_str(), input);
+    }
+
+    #[rstest]
+    #[case(InspectorView::Runs)]
+    #[case(InspectorView::Session)]
+    #[tokio::test]
+    async fn inspector_scroll_page_moves_selection(
+        #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
+        settings: Arc<Settings>,
+        #[case] view: super::InspectorView,
+        #[future]
+        inspector_corpus: (atuin_client::database::Sqlite, Vec<History>),
+    ) {
+        use crate::command::client::search::keybindings::Action;
+        let (db, entries) = inspector_corpus.await;
+        state.tab_index = 1;
+        // Start from a middle entry so page-down has somewhere to go.
+        state.inspecting_state.current = Some(entries[1].id);
+        state.inspecting_state.browser.select_view(view);
+        refresh_inspector(&mut state, &db, &settings).await;
+
+        let _ = state.execute_action(&Action::ScrollPageDown, &settings);
+        refresh_inspector(&mut state, &db, &settings).await;
+        assert_ne!(state.inspecting_state.current, Some(entries[1].id));
+
+        let _ = state.execute_action(&Action::ScrollPageUp, &settings);
+        refresh_inspector(&mut state, &db, &settings).await;
+        assert_eq!(state.inspecting_state.current, Some(entries[1].id));
+    }
+
+    #[rstest]
+    #[case(InspectorView::Runs)]
+    #[case(InspectorView::Session)]
+    #[tokio::test]
+    async fn inspector_scroll_to_extremes(
+        #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
+        settings: Arc<Settings>,
+        #[case] view: super::InspectorView,
+        #[future]
+        inspector_corpus: (atuin_client::database::Sqlite, Vec<History>),
+    ) {
+        use crate::command::client::search::keybindings::Action;
+        let (db, entries) = inspector_corpus.await;
+        state.tab_index = 1;
+        state.inspecting_state.current = Some(entries[1].id);
+        state.inspecting_state.browser.select_view(view);
+        refresh_inspector(&mut state, &db, &settings).await;
+
+        let _ = state.execute_action(&Action::ScrollToBottom, &settings);
+        refresh_inspector(&mut state, &db, &settings).await;
+        assert_eq!(state.inspecting_state.current, Some(entries[0].id));
+
+        let _ = state.execute_action(&Action::ScrollToTop, &settings);
+        refresh_inspector(&mut state, &db, &settings).await;
+        assert_eq!(state.inspecting_state.current, Some(entries.last().unwrap().id));
     }
 
     #[rstest]
